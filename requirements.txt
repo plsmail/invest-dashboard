@@ -2,3 +2,5 @@ streamlit>=1.46
 pykrx>=1.0.51
 plotly>=5.20
 pandas
+lxml
+requests

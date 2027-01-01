@@ -3,10 +3,13 @@ import datetime as dt
 import warnings
 
 import pandas as pd
+import requests
 import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 from pykrx import stock
+
+import dart_segments
 
 warnings.filterwarnings("ignore")
 st.set_page_config(page_title="K200·KQ150 대시보드", page_icon="📈", layout="wide")
@@ -122,6 +125,23 @@ def stock_investor(t: str, start: str, end: str) -> pd.DataFrame:
 def stock_foreign(t: str, start: str, end: str) -> pd.Series:
     df = stock.get_exhaustion_rates_of_foreign_investment(start, end, t)
     return df["보유수량"] / df["상장주식수"] * 100
+
+
+NAVER_HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def naver_finance(t: str, kind: str) -> tuple[pd.DataFrame, list[str]]:
+    """네이버 증권 요약 실적. kind = annual | quarter. 금액 단위 억원. (표, 컨센서스 기간 목록)"""
+    url = f"https://m.stock.naver.com/api/stock/{t}/finance/{kind}"
+    info = requests.get(url, headers=NAVER_HEADERS, timeout=10).json()["financeInfo"]
+    periods = [(p["key"], p["title"].rstrip(".") + ("(E)" if p["isConsensus"] == "Y" else "")) for p in info["trTitleList"]]
+    rows = {}
+    for row in info["rowList"]:
+        vals = [row["columns"].get(k, {}).get("value") for k, _ in periods]
+        rows[row["title"]] = pd.to_numeric(pd.Series(vals).str.replace(",", ""), errors="coerce").values
+    df = pd.DataFrame(rows, index=[title for _, title in periods]).T
+    return df, [title for _, title in periods if title.endswith("(E)")]
 
 
 # ── 공통 UI ────────────────────────────────────────────────────────
@@ -253,6 +273,153 @@ def page_screener():
         st.success(f"선택: {df.iloc[ev.selection.rows[0]]['종목명']} → 사이드바에서 ‘종목 상세’로 이동하세요.")
 
 
+# ── 3-1. 실적 (네이버) ─────────────────────────────────────────────
+def earnings_bars(df: pd.DataFrame, est: list[str], item: str, title: str) -> go.Figure:
+    s = df.loc[item] if item in df.index else pd.Series(dtype=float)
+    color = INVESTOR_COLORS["외국인"]
+    fig = go.Figure(go.Bar(
+        x=s.index, y=s.values, marker_color=color,
+        marker_opacity=[0.45 if p in est else 1 for p in s.index],
+        marker_pattern_shape=["/" if p in est else "" for p in s.index],
+        text=[f"{v:,.0f}" if pd.notna(v) else "" for v in s.values], textposition="outside",
+        hovertemplate="%{x}: %{y:,.0f}억<extra></extra>"))
+    fig.update_layout(title=title, showlegend=False, hovermode="closest", yaxis_tickformat=",.0f")
+    fig.update_xaxes(type="category")
+    return style_fig(fig, 320)
+
+
+def section_naver(t: str):
+    kind = st.segmented_control("주기", ["연간", "분기"], default="연간", key="earn_kind") or "연간"
+    try:
+        df, est = naver_finance(t, "annual" if kind == "연간" else "quarter")
+    except Exception as e:  # 네이버 응답 형식 변경·차단 대비
+        st.error(f"네이버 증권에서 실적을 불러오지 못했습니다: {e}")
+        return
+    a, b, c = st.columns(3)
+    a.plotly_chart(earnings_bars(df, est, "매출액", "매출액 (억원)"), width="stretch")
+    b.plotly_chart(earnings_bars(df, est, "영업이익", "영업이익 (억원)"), width="stretch")
+    ni = df.loc["지배주주순이익"].combine_first(df.loc["당기순이익"]) if "지배주주순이익" in df.index else df.loc["당기순이익"]
+    c.plotly_chart(earnings_bars(pd.concat([df, ni.rename("순이익").to_frame().T]), est, "순이익",
+                                 "지배주주순이익 (억원)"), width="stretch")
+    two_dec = {"영업이익률", "순이익률", "ROE", "부채비율", "당좌비율", "유보율", "PER", "PBR"}
+    shown = df.apply(lambda row: row.map(
+        lambda v: "" if pd.isna(v) else f"{v:,.2f}" if row.name in two_dec else f"{v:,.0f}"), axis=1)
+    st.dataframe(shown, width="stretch", height=600)
+    st.caption("출처: 네이버 증권(FnGuide). 금액 억원, 비율 %, EPS·BPS·주당배당금 원. "
+               "(E)는 증권사 컨센서스 추정치이며 빗금 막대로 표시됩니다(추정 순이익은 당기순이익). IFRS 연결 기준.")
+
+
+# ── 3-2. 사업부·지역 (DART) ────────────────────────────────────────
+CATEGORICAL = (["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767"] if DARK
+               else ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#e34948"])
+
+
+def dart_key() -> str | None:
+    try:
+        return st.secrets["DART_API_KEY"]
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=7 * 86400, show_spinner=False)
+def dart_corp_codes(key: str) -> dict[str, str]:
+    return dart_segments.corp_codes(key)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def dart_segment_data(key: str, corp: str) -> pd.DataFrame:
+    return dart_segments.segments(key, corp)
+
+
+def segment_order(d: pd.DataFrame) -> list[str]:
+    """최신 연도 매출 규모순. 색은 이 순서로 고정해 매출·영업이익 차트에서 같은 부문이 같은 색을 갖는다."""
+    base = d[d["항목"] == "매출액"] if (d["항목"] == "매출액").any() else d
+    latest = base.groupby("이름")["연도"].max().max()
+    size = base[base["연도"] == latest].groupby("이름")["값"].sum().abs()
+    rest = [n for n in d["이름"].unique() if n not in size.index]
+    return list(size.sort_values(ascending=False).index) + rest
+
+
+def segment_chart(d: pd.DataFrame, item: str, title: str, order: list[str]) -> go.Figure:
+    """연도별 막대. 매출액은 누적, 영업이익은 묶음(음수 가능). 8개 초과 부문은 기타로 합침."""
+    pv = d[d["항목"] == item].pivot_table(index="이름", columns="연도", values="값", aggfunc="sum")
+    names = [n for n in order if n in pv.index]
+    keep, fold = names[:7] if len(names) > 8 else names, names[7:] if len(names) > 8 else []
+    fig = go.Figure()
+    for name in keep:
+        row = pv.loc[name]
+        fig.add_trace(go.Bar(x=row.index, y=row.values, name=name, marker_color=CATEGORICAL[order.index(name)] if order.index(name) < 8 else "#8a8985",
+                             marker_line=dict(width=1, color="rgba(255,255,255,0.8)"),
+                             hovertemplate=f"{name} %{{x}}: %{{y:,.0f}}억<extra></extra>"))
+    if fold:
+        row = pv.loc[fold].sum()
+        fig.add_trace(go.Bar(x=row.index, y=row.values, name="기타(합산)", marker_color="#8a8985",
+                             hovertemplate="기타(합산) %{x}: %{y:,.0f}억<extra></extra>"))
+    fig.update_layout(title=title, barmode="stack" if item == "매출액" else "group", hovermode="closest",
+                      yaxis_tickformat=",.0f", bargap=0.35, legend_traceorder="normal")
+    fig.update_xaxes(type="category")
+    return style_fig(fig, 400)
+
+
+def segment_table(d: pd.DataFrame, item: str, order: list[str]) -> pd.DataFrame:
+    pv = d[d["항목"] == item].pivot_table(index="이름", columns="연도", values="값", aggfunc="sum")
+    pv = pv.loc[[n for n in order if n in pv.index]]
+    latest = pv.columns[-1]
+    out = pv.copy()
+    if len(pv.columns) > 1:
+        out["YoY(%)"] = (pv[latest] / pv[pv.columns[-2]] - 1) * 100
+    if item == "매출액":
+        out[f"{latest} 비중(%)"] = pv[latest] / pv[latest].sum() * 100
+    else:
+        rev_pv = d[d["항목"] == "매출액"].pivot_table(index="이름", columns="연도", values="값", aggfunc="sum")
+        if latest in rev_pv.columns:
+            out[f"{latest} 이익률(%)"] = pv[latest] / rev_pv[latest].reindex(pv.index) * 100
+    return out
+
+
+def section_dart(t: str):
+    key = dart_key()
+    if not key:
+        st.warning("DART API 키가 설정되지 않았습니다. Streamlit 앱 설정 → Secrets에 DART_API_KEY를 추가하세요.")
+        return
+    with st.spinner("DART 사업보고서(XBRL)에서 부문 정보를 읽는 중…"):
+        try:
+            corp = dart_corp_codes(key).get(t)
+            df = dart_segment_data(key, corp) if corp else pd.DataFrame()
+        except Exception as e:
+            st.error(f"DART 조회 실패: {e}")
+            return
+    if df.empty:
+        st.info("이 종목은 사업보고서 XBRL 주석에 사업부·지역 정보가 태깅되어 있지 않습니다. "
+                "DART 원문 ‘II. 사업의 내용’을 참고하세요.")
+        reports = dart_segments.annual_reports(key, corp, 1) if corp else []
+        if reports:
+            st.link_button(f"DART {reports[0]['year']} 사업보고서 열기",
+                           f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={reports[0]['rcept_no']}")
+        return
+
+    kinds = [k for k in ("사업부", "제품·서비스", "지역") if k in set(df["구분"])]
+    kind = st.segmented_control("구분", kinds, default=kinds[0], key="seg_kind") or kinds[0]
+    d = df[df["구분"] == kind]
+    has_op = (d["항목"] == "영업이익").any()
+    cols = st.columns(2) if has_op else [st.container()]
+    order = segment_order(d)
+    cols[0].plotly_chart(segment_chart(d, "매출액", f"{kind}별 매출액 (억원)", order), width="stretch")
+    if has_op:
+        cols[1].plotly_chart(segment_chart(d, "영업이익", f"{kind}별 영업이익 (억원)", order), width="stretch")
+
+    for item in ("매출액", "영업이익") if has_op else ("매출액",):
+        tbl = segment_table(d, item, order)
+        st.markdown(f"**{kind}별 {item} (억원)**")
+        st.dataframe(tbl, width="stretch", column_config={
+            c: st.column_config.NumberColumn(format="%,.0f" if str(c).isdigit() else "%.1f") for c in tbl.columns})
+    missing = [k for k in ("사업부", "지역") if k not in kinds]
+    note = f" 이 종목은 {'·'.join(missing)} 정보가 태깅되어 있지 않습니다." if missing else ""
+    st.caption("출처: DART 사업보고서 XBRL 주석(연결 기준, 최근 3개 보고서). 단위 억원. "
+               "부문 매출은 내부거래 제거 전 금액이라 합계가 연결 매출보다 클 수 있습니다. "
+               "회사가 부문 구분을 바꾼 해에는 일부 연도가 비어 있을 수 있습니다." + note)
+
+
 # ── 3. 종목 상세 ───────────────────────────────────────────────────
 def page_detail():
     options = table.sort_values("시가총액", ascending=False)
@@ -275,6 +442,13 @@ def page_detail():
     m[4].metric("외국인지분율", f"{r['외국인지분율']:.2f}%", f"{r['지분율변화(1M)']:+.2f}%p (1M)",
                 delta_color=kcolor(r['지분율변화(1M)']))
     m[5].metric(f"외국인 순매수 {netbuy_days}일", f"{r['외국인 순매수']:+,.0f}억")
+
+    section = st.segmented_control("보기", ["주가·수급", "실적", "사업부·지역"], default="주가·수급",
+                                   key="detail_view") or "주가·수급"
+    if section == "실적":
+        return section_naver(t)
+    if section == "사업부·지역":
+        return section_dart(t)
 
     with st.spinner("차트 불러오는 중…"):
         px = stock_ohlcv(t, start, latest)
