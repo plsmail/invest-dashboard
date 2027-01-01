@@ -267,7 +267,7 @@ def page_detail():
     start = range_start(latest, rng)
 
     st.header(f"{r['종목명']} · {r['지수']}")
-    m = st.columns(6)
+    m = st.columns(3) + st.columns(3)
     m[0].metric("종가", f"{r['종가']:,.0f}원", f"{r['1일']:+.2f}%", delta_color=kcolor(r['1일']))
     m[1].metric("시가총액", f"{r['시가총액'] / 1e4:,.1f}조")
     m[2].metric("1개월", f"{r['1개월']:+.2f}%")
